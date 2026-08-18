@@ -1,0 +1,17 @@
+# graph-monitor bundle patch.
+# Inserts the host+client dual-face plugin into the profile composition.
+# The client half (dsh.client) is discovered by dsh-client-modules from this
+# same row's package; /plugins/graph-monitor/client.js serves the bundle.
+
+- insert:
+    # Host half: a GRAPH workflow engine (LangGraph-style nodes + edges) with a
+    # live event log and HTTP API under /graph-monitor. Config keys:
+    #   nodeDelayMs:  simulated per-node execution delay (default 750)
+    #   llmDelayMs:   simulated LLM/agent/tool node delay (default 950)
+    #   keepRuns:     how many finished run records to retain (default 20)
+    - id: graph-monitor
+      name: 'graph-monitor'
+      config:
+        nodeDelayMs: 750
+        llmDelayMs: 950
+        keepRuns: 20
