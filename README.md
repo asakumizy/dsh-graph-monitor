@@ -253,15 +253,6 @@ node "$env:USERPROFILE\.dsh\profiles\node_modules\graph-monitor\test\engine.test
 
 ---
 
-## 隐私与安全
-
-- 本仓库**不包含**任何 API 凭证、key、私人路径或其他敏感信息。
-- `nodeExecutor: simulated` 时节点执行为模拟，不向外部服务发送真实数据；`real` 模式下 `fn`/`tool`/`agent`/`llm` 会调用 DSH 真实能力（codeRuntime / tools / subagents / llm），数据遵循 DSH 既有安全边界。
-- `fn` 节点默认只从白名单 `handler` 目录选择；`real` 模式的内联 `code` 经 DSH `codeRuntime` 执行，**绝不使用 `eval`**。
-- workflow 数据与运行记录仅保存在本机（`~/.dsh/graph-monitor/`），运行记录为内存态，重启即清空。
-
----
-
 ## 已知限制
 
 - `nodeExecutor: real` 依赖 DSH 真实能力（codeRuntime / tools / subagents / llm），对应能力缺失或执行出错时该节点回退到模拟。
