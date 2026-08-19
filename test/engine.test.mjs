@@ -21,7 +21,7 @@ function stubCtx() {
     provided: null,
     provide(name, value) { ctx.provided = { name, value }; return () => {}; },
     effect(fn) { const result = fn(); return typeof result === "function" ? result : () => {}; },
-    get(name) { return ctx.webServer; },
+    get(name) { return ctx[name]; },
     webServer: null,
   };
   return ctx;
@@ -90,7 +90,7 @@ async function main() {
   const engine = ctx.provided.value;
   check("service provided", engine !== null && typeof engine.listWorkflows === "function");
   const workflows = engine.listWorkflows();
-  check("builtin workflows seeded", ["research-triage", "text-pipeline", "customer-agent"].every((id) => workflows.some((w) => w.id === id)), workflows.map((w) => w.id));
+  check("4 builtin workflows seeded", ["research-triage", "text-pipeline", "customer-agent", "parallel-demo"].every((id) => workflows.some((w) => w.id === id)), workflows.map((w) => w.id));
 
   const handler = ws.routes[0].handler;
   check("route registered under /graph-monitor", ws.routes[0].path === "/graph-monitor");
@@ -225,12 +225,194 @@ async function main() {
     } }), res);
     await done;
     const { readdir } = await import("node:fs/promises");
-    const { dshHomePath } = await import("@deepseek-ai/dsh-home-paths");
-    const dir = dshHomePath("graph-monitor", "workflows");
+    const { join } = await import("node:path");
+    const { homedir } = await import("node:os");
+    const dir = join(homedir(), ".dsh", "graph-monitor", "workflows");
     const files = await readdir(dir);
     check("workflow persisted to ~/.dsh/graph-monitor/workflows", files.includes("persist-check.json"), files);
     // cleanup
     await handler(makeRequest("DELETE", "/graph-monitor/workflows/persist-check"), { writeHead(){}, end(){} }).catch(() => {});
+  }
+
+  // --- parallel-demo: structured state + concurrent branches + merge ---
+  {
+    const t0 = Date.now();
+    const res = {};
+    const done = readResponse(res);
+    await handler(makeRequest("POST", "/graph-monitor/workflows/parallel-demo/run", { input: "I love this product, it is amazing!" }), res);
+    const runId3 = JSON.parse((await done).body).runId;
+    let final3 = null;
+    for (let i = 0; i < 200 && final3 === null; i++) {
+      const r3 = {};
+      const d3 = readResponse(r3);
+      await handler(makeRequest("GET", "/graph-monitor/runs/" + runId3), r3);
+      const o3 = JSON.parse((await d3).body);
+      if (o3.ok && o3.run.status !== "running") final3 = o3.run;
+      else await new Promise((r) => setTimeout(r, 20));
+    }
+    const elapsed = Date.now() - t0;
+    check("parallel-demo completed", final3 !== null && final3.status === "completed", final3 && final3.status);
+    const hasSentiment = final3 && Object.keys(final3.nodes).some((k) => k.startsWith("sentiment"));
+    const hasEntities = final3 && Object.keys(final3.nodes).some((k) => k.startsWith("entities"));
+    const hasJoin = final3 && Object.keys(final3.nodes).some((k) => k.startsWith("join"));
+    check("parallel-demo ran sentiment branch", hasSentiment);
+    check("parallel-demo ran entities branch", hasEntities);
+    check("parallel-demo merged branches", hasJoin);
+    const mergeEvent = final3 && final3.events.find((e) => e.type === "graph/merge");
+    const mergeInputs = mergeEvent && Array.isArray(mergeEvent.inputs) ? mergeEvent.inputs : [];
+    const mergeStates = mergeInputs.map((i) => i.state).filter(Boolean);
+    const mergedData = mergeStates.reduce((acc, s) => Object.assign(acc, s.data || {}), {});
+    check("parallel-demo merge captured sentiment", typeof mergedData.sentiment === "string", mergedData);
+    check("parallel-demo merge captured entities", typeof mergedData.entities === "string", mergedData);
+    check("parallel-demo final summary is a string", final3 && final3.state && typeof final3.state.data.summary === "string", final3 && final3.state);
+    // With nodeDelayMs=5 and llmDelayMs=5, sequential would be ~30ms; concurrent should be ~20ms.
+    // We only assert it is not absurdly slow, but the order of branch keys proves concurrency.
+    check("parallel-demo ran in reasonable time", elapsed < 500, elapsed);
+    check("parallel-demo order has branch keys", final3 && final3.order.some((k) => k.includes(":branch-")));
+  }
+
+  // --- real executor: fn code + tool execute bound when capability exists ---
+  {
+    const ctx = stubCtx();
+    const codeCalls = [];
+    const toolCalls = [];
+    ctx.codeRuntime = {
+      run: async (req) => { codeCalls.push(req.program); return { value: "CODE_OUTPUT", logs: ["ok"] }; }
+    };
+    ctx.tools = {
+      register: () => () => {},
+      execute: async (exec) => { toolCalls.push(exec.name); return { isError: false, value: "TOOL_OUTPUT" }; }
+    };
+    const ws = fakeWebServer(ctx);
+    ctx.webServer = ws;
+    apply(ctx, { nodeDelayMs: 5, llmDelayMs: 5, keepRuns: 10, nodeExecutor: "real" });
+    await new Promise((r) => setTimeout(r, 50));
+    const engine = ctx.provided.value;
+
+    const fnWf = {
+      id: "real-fn", name: "Real fn", entry: "f",
+      nodes: [{ id: "f", kind: "fn", label: "F", code: "return 'hello from code'" }],
+      edges: [{ src: "START", dst: "f" }, { src: "f", dst: "END" }]
+    };
+    await engine.saveWorkflow(fnWf);
+    const r1 = engine.startRun("real-fn", "input", undefined);
+    let run1 = null;
+    for (let i = 0; i < 200 && run1 === null; i++) {
+      const cur = engine.getRun(r1.runId);
+      if (cur && cur.status !== "running") { run1 = cur; break; }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    check("real fn invoked codeRuntime with its code", codeCalls.length > 0 && codeCalls[0] === "return 'hello from code'", codeCalls);
+    check("real fn output comes from codeRuntime value", run1 && run1.finalOutput === "CODE_OUTPUT", run1 && run1.finalOutput);
+
+    const toolWf = {
+      id: "real-tool", name: "Real tool", entry: "t",
+      nodes: [{ id: "t", kind: "tool", label: "T", tool: "my_tool", arguments: { x: 1 } }],
+      edges: [{ src: "START", dst: "t" }, { src: "t", dst: "END" }]
+    };
+    await engine.saveWorkflow(toolWf);
+    const r2 = engine.startRun("real-tool", "input", undefined);
+    let run2 = null;
+    for (let i = 0; i < 200 && run2 === null; i++) {
+      const cur = engine.getRun(r2.runId);
+      if (cur && cur.status !== "running") { run2 = cur; break; }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    check("real tool invoked tools.execute", toolCalls.includes("my_tool"), toolCalls);
+    check("real tool output comes from tool value", run2 && run2.finalOutput === "TOOL_OUTPUT", run2 && run2.finalOutput);
+
+    await engine.deleteWorkflow("real-fn");
+    await engine.deleteWorkflow("real-tool");
+  }
+
+  // --- real executor falls back to simulated when capability is missing ---
+  {
+    const ctx = stubCtx(); // no codeRuntime / tools.execute
+    const ws = fakeWebServer(ctx);
+    ctx.webServer = ws;
+    apply(ctx, { nodeDelayMs: 5, llmDelayMs: 5, keepRuns: 10, nodeExecutor: "real" });
+    await new Promise((r) => setTimeout(r, 50));
+    const engine = ctx.provided.value;
+    const fnWf = {
+      id: "real-fn-fallback", name: "Real fn fallback", entry: "f",
+      nodes: [{ id: "f", kind: "fn", label: "F", code: "return 'x'" }],
+      edges: [{ src: "START", dst: "f" }, { src: "f", dst: "END" }]
+    };
+    await engine.saveWorkflow(fnWf);
+    const r = engine.startRun("real-fn-fallback", "input", undefined);
+    let run = null;
+    for (let i = 0; i < 200 && run === null; i++) {
+      const cur = engine.getRun(r.runId);
+      if (cur && cur.status !== "running") { run = cur; break; }
+      await new Promise((r2) => setTimeout(r2, 20));
+    }
+    check("real fn without codeRuntime falls back and completes", run && run.status === "completed", run && run.status);
+    await engine.deleteWorkflow("real-fn-fallback");
+  }
+
+  // --- real executor: agent delegation + llm stream bound when capability exists ---
+  {
+    const ctx = stubCtx();
+    const agentStarts = [];
+    const llmStreams = [];
+    ctx.subagents = {
+      list: () => ["in-process"],
+      start: async (provider, request) => {
+        agentStarts.push({ provider, prompt: request.prompt });
+        return { result: { output: "AGENT_DONE" }, dispose: () => {} };
+      }
+    };
+    ctx.llm = {
+      stream: async function* (options) {
+        llmStreams.push(options.provider + "/" + options.model);
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "text-delta", index: 0, text: "REAL_LLM" };
+        yield { type: "block-end", index: 0, block: { type: "text", text: "REAL_LLM" } };
+        yield { type: "finish", reason: { kind: "stop" } };
+      }
+    };
+    const ws = fakeWebServer(ctx);
+    ctx.webServer = ws;
+    apply(ctx, { nodeDelayMs: 5, llmDelayMs: 5, keepRuns: 10, nodeExecutor: "real" });
+    await new Promise((r) => setTimeout(r, 50));
+    const engine = ctx.provided.value;
+
+    const execAgent = { options: { provider: "deepseek", model: "deepseek-chat", maxTokens: 100 } };
+
+    const agentWf = {
+      id: "real-agent", name: "Real agent", entry: "a",
+      nodes: [{ id: "a", kind: "agent", label: "A" }],
+      edges: [{ src: "START", dst: "a" }, { src: "a", dst: "END" }]
+    };
+    await engine.saveWorkflow(agentWf);
+    const r1 = engine.startRun("real-agent", "delegate me", undefined, { agent: execAgent, subagentProvider: "in-process" });
+    let run1 = null;
+    for (let i = 0; i < 200 && run1 === null; i++) {
+      const cur = engine.getRun(r1.runId);
+      if (cur && cur.status !== "running") { run1 = cur; break; }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    check("real agent invoked subagents.start with prompt", agentStarts.length > 0 && agentStarts[0].prompt === "delegate me", agentStarts);
+    check("real agent output from subagent", run1 && run1.finalOutput === "AGENT_DONE", run1 && run1.finalOutput);
+
+    const llmWf = {
+      id: "real-llm", name: "Real llm", entry: "l",
+      nodes: [{ id: "l", kind: "llm", label: "L" }],
+      edges: [{ src: "START", dst: "l" }, { src: "l", dst: "END" }]
+    };
+    await engine.saveWorkflow(llmWf);
+    const r2 = engine.startRun("real-llm", "think about this", undefined, { agent: execAgent });
+    let run2 = null;
+    for (let i = 0; i < 200 && run2 === null; i++) {
+      const cur = engine.getRun(r2.runId);
+      if (cur && cur.status !== "running") { run2 = cur; break; }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    check("real llm invoked llm.stream with agent route", llmStreams.length > 0 && llmStreams[0] === "deepseek/deepseek-chat", llmStreams);
+    check("real llm output from stream", run2 && run2.finalOutput === "REAL_LLM", run2 && run2.finalOutput);
+
+    await engine.deleteWorkflow("real-agent");
+    await engine.deleteWorkflow("real-llm");
   }
 
   console.log(failures.length === 0 ? "\nALL TESTS PASSED" : `\n${failures.length} TEST(S) FAILED`);
@@ -238,3 +420,4 @@ async function main() {
 }
 
 main().catch((err) => { console.error(err); process.exit(2); });
+

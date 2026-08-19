@@ -9,9 +9,14 @@
     #   nodeDelayMs:  simulated per-node execution delay (default 750)
     #   llmDelayMs:   simulated LLM/agent/tool node delay (default 950)
     #   keepRuns:     how many finished run records to retain (default 20)
+    #   nodeExecutor: node execution backend — "simulated" (default) | "real"
+    #                 ("real" binds fn/tool/agent/llm nodes to real DSH
+    #                 capabilities when available; missing capabilities fall
+    #                 back to simulated behavior)
     - id: graph-monitor
       name: 'graph-monitor'
       config:
         nodeDelayMs: 750
         llmDelayMs: 950
         keepRuns: 20
+        nodeExecutor: real

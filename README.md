@@ -13,7 +13,7 @@
 - **运行历史**：每次运行可回看，含最终输出。
 - **健壮轮询**：单调游标 + 截断安全事件日志（超过 2000 条后增量推送依然正确）。
 
-> 说明：节点执行为**模拟**（固定延迟 + 模板输出），不真正调用模型/工具 —— 插件定位是可视化监视表面，后续可接真实执行器。
+> 说明：节点执行支持两种后端 —— `nodeExecutor: simulated`（默认，固定延迟 + 模板输出，不真正调用模型/工具）与 `nodeExecutor: real`（`fn` / `tool` / `agent` / `llm` 节点绑定 DSH 真实能力，能力缺失自动回退模拟）。详见下方「执行后端」。
 
 ---
 
@@ -66,6 +66,7 @@ Copy-Item "lib\client.js" "$dst\lib\"
         nodeDelayMs: 750
         llmDelayMs: 950
         keepRuns: 20
+        nodeExecutor: real   # "simulated"（默认固定延迟）| "real"（绑定 DSH 真实能力，缺失回退模拟）
 ```
 
 ### 方式二：bundle 引用
@@ -129,8 +130,8 @@ Copy-Item "lib\client.js" "$dst\lib\"
 |---|---|
 | `llm` | LLM 推理步骤（模拟延迟） |
 | `agent` | Agent 循环（规划 + 执行） |
-| `tool` | 工具调用 |
-| `fn` | 从目录中选定的命名处理器函数（绝不 eval） |
+| `tool` | 工具调用（`real` 模式下 `tool` 名 + `arguments` 调用真实工具） |
+| `fn` | 命名处理器函数（目录白名单，绝不 `eval`）；`real` 模式可改用内联 JS `code` |
 | `echo` | 透传 |
 | `sleep` | 暂停（用于动画节奏） |
 | `parallel` | 并行扇出到多个下游分支 |
@@ -138,7 +139,13 @@ Copy-Item "lib\client.js" "$dst\lib\"
 
 ### fn 处理器目录
 
-`uppercase` · `lowercase` · `reverse` · `wordCount` · `charCount` · `trim` · `slugify` · `titleCase`
+**基础文本**：`uppercase` · `lowercase` · `reverse` · `wordCount` · `charCount` · `trim` · `slugify` · `titleCase`
+
+**客服话术**（售前/售后 canned answers）：`productAnswer` · `returnAnswer` · `warrantyAnswer` · `repairAnswer` · `orderAnswer` · `logisticsAnswer` · `handoff`
+
+**天气**（高德 Web 服务 API）：`weatherCity`（解析城市）· `amapWeather`（实时 + 预报；需配置 `AMAP_KEY` 环境变量或 `~/.dsh/graph-monitor/amap-key.txt`）
+
+在 `real` 模式下，`fn` 节点还可改用内联 JS `code` 字段（优先于 `handler` 目录）。
 
 ### 条件路由（router）
 
@@ -149,6 +156,9 @@ Copy-Item "lib\client.js" "$dst\lib\"
 | `containsYes` / `containsNo` | 输出含 yes/是/true · no/否/false |
 | `isShort` / `isLong` | 输出 ≤ 40 字符 · > 40 字符 |
 | `mentionsCode` | 输出提及 code/代码 |
+| `human` / `presales` / `aftersales` | 客服意图：人工 / 售前咨询 / 售后问题 |
+| `returnRequest` / `warranty` / `repair` / `order` / `logistics` | 客服细分：退货退款 / 质保保修 / 维修故障 / 下单支付 / 物流 |
+| `isError` | 输出以 `ERROR` 开头（用于失败分支） |
 
 ### workflow JSON 形状
 
@@ -177,8 +187,29 @@ Copy-Item "lib\client.js" "$dst\lib\"
 | `research-triage` | 分类请求：简单走小模型快路径，复杂走完整 agent 循环 + 工具 |
 | `text-pipeline` | 确定性数据管道：normalize → transform → measure → 长短分流 |
 | `customer-agent` | 客服：理解 →（已知→直接回答 \| 未知→搜索工具→升级）→ 关闭 |
+| `parallel-demo` | 并行分支：fanout → sentiment/entities 并行 → merge → summarize（演示 `parallel`/`merge` 与 `reads`/`writesTo` 结构化 State） |
 
 （可通过设置编辑器自行扩展现有或新建 workflow。）
+
+---
+
+## 执行后端（nodeExecutor）
+
+`nodeExecutor` 配置键控制节点执行后端：
+
+| 值 | 行为 |
+|---|---|
+| `simulated`（默认） | 固定延迟 + 模板输出，纯可视化演示，不调用任何真实能力 |
+| `real` | `fn` / `tool` / `agent` / `llm` 节点绑定 DSH 真实能力；能力缺失或执行出错时自动回退到模拟，不会中断运行 |
+
+`real` 模式下的节点映射：
+
+- **`fn`** —— 可写内联 JS `code` 字段，通过 `codeRuntime.run` 执行；运行时可用 `input()` 取上游输入、`stateGet(key)` / `stateSet(key, value)` 读写结构化 State。无 `code` 时回退到目录 `handler`。
+- **`tool`** —— 写 `tool`（工具名）+ `arguments`（对象），调用 `tools.execute()`。
+- **`agent`** —— 运行 execContext 携带父 Agent 时经 `subagents.start()` 委派给子代理。
+- **`llm`** —— 经 `llm.stream()` 调用模型流式推理。
+
+> 提示：`fn`/`tool` 的真实路径无需运行 execContext，从设置页「运行」即可触发；`llm`/`agent` 的真实路径依赖 execContext（通常经对话 `/workflow` 指令或 `graph_monitor_run` 工具触发）。
 
 ---
 
@@ -189,6 +220,7 @@ Copy-Item "lib\client.js" "$dst\lib\"
 | `nodeDelayMs` | `750` | 普通节点模拟执行延迟（动画节奏） |
 | `llmDelayMs` | `950` | llm / agent / tool 节点模拟延迟 |
 | `keepRuns` | `20` | 保留的已完成运行记录数（LRU 淘汰） |
+| `nodeExecutor` | `simulated` | 执行后端：`simulated`（模拟）\| `real`（绑定 DSH 真实能力，缺失回退模拟） |
 
 ---
 
@@ -224,16 +256,17 @@ node "$env:USERPROFILE\.dsh\profiles\node_modules\graph-monitor\test\engine.test
 ## 隐私与安全
 
 - 本仓库**不包含**任何 API 凭证、key、私人路径或其他敏感信息。
-- 节点执行为**模拟**，不会向外部服务发送真实数据。
-- `fn` 节点只能从白名单处理器中选择，**绝不 `eval`** 任意代码。
+- `nodeExecutor: simulated` 时节点执行为模拟，不向外部服务发送真实数据；`real` 模式下 `fn`/`tool`/`agent`/`llm` 会调用 DSH 真实能力（codeRuntime / tools / subagents / llm），数据遵循 DSH 既有安全边界。
+- `fn` 节点默认只从白名单 `handler` 目录选择；`real` 模式的内联 `code` 经 DSH `codeRuntime` 执行，**绝不使用 `eval`**。
 - workflow 数据与运行记录仅保存在本机（`~/.dsh/graph-monitor/`），运行记录为内存态，重启即清空。
 
 ---
 
 ## 已知限制
 
-- 节点执行为模拟（固定延迟 + 模板输出），不真正调用模型/工具。
-- `fn` 只能从固定目录选处理器，不支持任意代码。
+- `nodeExecutor: real` 依赖 DSH 真实能力（codeRuntime / tools / subagents / llm），对应能力缺失或执行出错时该节点回退到模拟。
+- `llm` / `agent` 的真实路径依赖运行 execContext（经对话 `/workflow` 指令或 `graph_monitor_run` 工具触发）；从设置页「运行」的无 execContext 运行只会走 `fn`(code)/`tool` 的真实路径，`llm`/`agent` 回退模拟。
+- `fn` 的内联 `code` 仅在 `real` 模式执行；`simulated` 模式走 `handler` 目录（`code` 被忽略）。
 - 插件改动需重启 DSH Desktop；旧会话的工具面在会话创建时固化。
 - 运行记录与事件日志在内存中（LRU 上限 keepRuns / 2000 条事件），重启即清空。
 
