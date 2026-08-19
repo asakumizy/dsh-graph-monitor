@@ -77,6 +77,35 @@ function check(name, cond, extra) {
   else { failures.push(name); console.log("  FAIL", name, extra !== void 0 ? JSON.stringify(extra) : ""); }
 }
 
+// A code runtime stub that actually evaluates the predicate program, wiring the
+// `graph` global with `input` / `stateGet` from the engine's bindings. An
+// optional `onRun(req, callCount)` override lets a test script error-then-
+// succeed (retry) or inject latency (timeout).
+function codeRuntimeStub(opts = {}) {
+  const calls = [];
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runtime = {
+    calls,
+    // Mutable so a single stub can switch behavior between workflows without
+    // re-applying (the engine captures the code runtime once at build time).
+    handler: typeof opts.onRun === "function" ? opts.onRun : null,
+    async run(req) {
+      calls.push(req);
+      if (typeof runtime.handler === "function") return await runtime.handler(req, calls.length);
+      const bind = (req.bindings || []).find((b) => b && b.global === "graph");
+      const graph = {};
+      if (bind && bind.functions) for (const [k, fn] of Object.entries(bind.functions)) graph[k] = fn;
+      try {
+        const value = await new AsyncFunction("graph", req.program)(graph);
+        return { value, logs: [] };
+      } catch (e) {
+        return { error: String(e), logs: [] };
+      }
+    }
+  };
+  return runtime;
+}
+
 async function main() {
   const ctx = stubCtx();
   const session = fakeSession("session-test-1");
@@ -413,6 +442,376 @@ async function main() {
 
     await engine.deleteWorkflow("real-agent");
     await engine.deleteWorkflow("real-llm");
+  }
+
+  // --- new primitives: gate / switch / subgraph ---
+  {
+    const ctx = stubCtx();
+    const ws = fakeWebServer(ctx);
+    ctx.webServer = ws;
+    apply(ctx, { nodeDelayMs: 5, llmDelayMs: 5, keepRuns: 10 });
+    await new Promise((r) => setTimeout(r, 50));
+    const engine = ctx.provided.value;
+
+    async function pollRun(runId) {
+      for (let i = 0; i < 200; i++) {
+        const cur = engine.getRun(runId);
+        if (cur && cur.status !== "running") return cur;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return engine.getRun(runId);
+    }
+
+    await engine.saveWorkflow({
+      id: "gate-pass", name: "Gate pass", entry: "g",
+      nodes: [
+        { id: "g", kind: "gate", label: "G", condition: { source: "router", name: "containsYes" }, pass: "yes-node" },
+        { id: "yes-node", kind: "echo", label: "Yes" }
+      ],
+      edges: [{ src: "START", dst: "g", label: "start" }, { src: "yes-node", dst: "END", label: "done" }]
+    });
+    const gatePass = await pollRun(engine.startRun("gate-pass", "yes").runId);
+    check("gate passes through on containsYes", gatePass.status === "completed" && gatePass.finalOutput === "yes", gatePass.status + " / " + gatePass.finalOutput);
+    check("gate pass routed to pass target", gatePass.order.includes("yes-node"), gatePass.order);
+    const gateEv = gatePass.events.find((e) => e.type === "graph/gate");
+    check("gate emitted graph/gate passed", gateEv && gateEv.passed === true, gateEv && gateEv.passed);
+
+    await engine.saveWorkflow({
+      id: "gate-block", name: "Gate block", entry: "g",
+      nodes: [
+        { id: "g", kind: "gate", label: "G", condition: { source: "router", name: "containsYes" }, pass: "yes-node" },
+        { id: "yes-node", kind: "echo", label: "Yes" }
+      ],
+      edges: [{ src: "START", dst: "g" }, { src: "yes-node", dst: "END" }]
+    });
+    const gateBlock = await pollRun(engine.startRun("gate-block", "no").runId);
+    const gateBlockEv = gateBlock.events.find((e) => e.type === "graph/gate");
+    check("gate blocks with status blocked", gateBlock.status === "blocked" && !gateBlock.order.includes("yes-node"), gateBlock.status + " / " + gateBlock.order);
+    check("gate emitted graph/gate not passed", gateBlockEv && gateBlockEv.passed === false, gateBlockEv && gateBlockEv.passed);
+    check("run has blockedAt set", gateBlock.blockedAt === "g", gateBlock.blockedAt);
+
+    await engine.saveWorkflow({
+      id: "switch-r", name: "Switch", entry: "s",
+      nodes: [
+        { id: "s", kind: "switch", label: "S", cases: [{ when: { source: "router", name: "containsYes" }, to: "a-node" }], default: "b-node" },
+        { id: "a-node", kind: "echo", label: "A" },
+        { id: "b-node", kind: "echo", label: "B" }
+      ],
+      edges: [{ src: "START", dst: "s" }, { src: "a-node", dst: "END" }, { src: "b-node", dst: "END" }]
+    });
+    const sw1 = await pollRun(engine.startRun("switch-r", "yes").runId);
+    const sw2 = await pollRun(engine.startRun("switch-r", "zzz").runId);
+    check("switch routed to case on match", sw1.order.includes("a-node") && !sw1.order.includes("b-node"), sw1.order);
+    check("switch routed to default on miss", sw2.order.includes("b-node") && !sw2.order.includes("a-node"), sw2.order);
+
+    await engine.saveWorkflow({
+      id: "sub-r", name: "Subgraph", entry: "sg",
+      nodes: [
+        { id: "sg", kind: "subgraph", label: "SG", graph: {
+          entry: "inner-a",
+          nodes: [{ id: "inner-a", kind: "fn", label: "Inner", handler: "uppercase" }],
+          edges: [{ src: "START", dst: "inner-a" }, { src: "inner-a", dst: "END" }]
+        } }
+      ],
+      edges: [{ src: "START", dst: "sg" }, { src: "sg", dst: "END" }]
+    });
+    const sub = await pollRun(engine.startRun("sub-r", "hello").runId);
+    check("subgraph ran nested fn and passed output", sub.status === "completed" && sub.finalOutput === "HELLO", sub.status + " / " + sub.finalOutput);
+    check("subgraph emitted nested node events", sub.events.some((e) => e.type === "graph/node-start" && e.node === "inner-a"));
+
+    await engine.deleteWorkflow("gate-pass");
+    await engine.deleteWorkflow("gate-block");
+    await engine.deleteWorkflow("switch-r");
+    await engine.deleteWorkflow("sub-r");
+  }
+
+  // --- mutation: fn code produces ops, graph grows mid-run ---
+  {
+    const ctx = stubCtx();
+    ctx.codeRuntime = {
+      run: async () => ({ value: { ops: [
+        { op: "addNode", node: { id: "added", kind: "echo", label: "Added" } },
+        { op: "addEdge", edge: { src: "m", dst: "added" } },
+        { op: "addEdge", edge: { src: "added", dst: "END" } }
+      ] } })
+    };
+    const ws = fakeWebServer(ctx);
+    ctx.webServer = ws;
+    apply(ctx, { nodeDelayMs: 5, llmDelayMs: 5, keepRuns: 10, nodeExecutor: "real" });
+    await new Promise((r) => setTimeout(r, 50));
+    const engine = ctx.provided.value;
+    await engine.saveWorkflow({
+      id: "mut-r", name: "Mutate", entry: "m",
+      nodes: [{ id: "m", kind: "fn", label: "M", code: "return { ops: graphOps() }" }],
+      edges: [{ src: "START", dst: "m" }]
+    });
+    const runId = engine.startRun("mut-r", "hi").runId;
+    let run = null;
+    for (let i = 0; i < 200 && run === null; i++) {
+      const cur = engine.getRun(runId);
+      if (cur && cur.status !== "running") { run = cur; break; }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    check("mutation added node was executed", run && run.order.includes("added"), run && run.order);
+    check("mutation graph includes added node", run && run.graph && run.graph.nodes.some((n) => n.id === "added"), run && run.graph && run.graph.nodes.map((n) => n.id));
+    const mutEv = run && run.events.find((e) => e.type === "graph/mutate");
+    check("mutation emitted graph/mutate ok", mutEv && mutEv.ok === true, mutEv && JSON.stringify(mutEv.errors));
+    await engine.deleteWorkflow("mut-r");
+  }
+
+  // --- stage B: llm node emits structured ops (fenced JSON) and mutates graph ---
+  {
+    const ctx = stubCtx();
+    const prompts = [];
+    ctx.llm = {
+      stream: async function* (options) {
+        prompts.push(JSON.stringify(options));
+        const json = '```json\n{"ops":[' +
+          '{"op":"addNode","node":{"id":"llm-added","kind":"echo","label":"LLMAdded"}},' +
+          '{"op":"addEdge","edge":{"src":"l","dst":"llm-added"}},' +
+          '{"op":"addEdge","edge":{"src":"llm-added","dst":"END"}}' +
+          ']}\n```';
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "text-delta", index: 0, text: json };
+        yield { type: "block-end", index: 0, block: { type: "text", text: json } };
+        yield { type: "finish", reason: { kind: "stop" } };
+      }
+    };
+    const ws = fakeWebServer(ctx);
+    ctx.webServer = ws;
+    apply(ctx, { nodeDelayMs: 5, llmDelayMs: 5, keepRuns: 10, nodeExecutor: "real" });
+    await new Promise((r) => setTimeout(r, 50));
+    const engine = ctx.provided.value;
+    await engine.saveWorkflow({
+      id: "ops-llm", name: "Ops llm", entry: "l",
+      nodes: [{ id: "l", kind: "llm", label: "L", emitOps: true }],
+      edges: [{ src: "START", dst: "l" }]
+    });
+    const execAgent = { options: { provider: "deepseek", model: "deepseek-chat" } };
+    const runId = engine.startRun("ops-llm", "make a node", undefined, { agent: execAgent }).runId;
+    let run = null;
+    for (let i = 0; i < 200 && run === null; i++) {
+      const cur = engine.getRun(runId);
+      if (cur && cur.status !== "running") { run = cur; break; }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    check("llm emitOps injects OPS_PROMPT", prompts.length > 0 && prompts[0].includes("graph-mutation ops"), prompts);
+    check("llm emitOps mutated graph (added node executed)", run && run.order.includes("llm-added"), run && run.order);
+    const mutEv = run && run.events.find((e) => e.type === "graph/mutate");
+    check("llm emitOps emitted graph/mutate ok", mutEv && mutEv.ok === true, mutEv && JSON.stringify(mutEv.errors));
+    await engine.deleteWorkflow("ops-llm");
+  }
+
+  // --- stage B: agent node emits structured ops (bare array) and mutates graph ---
+  {
+    const ctx = stubCtx();
+    const prompts = [];
+    ctx.subagents = {
+      list: () => ["in-process"],
+      start: async (provider, request) => {
+        prompts.push(request.prompt);
+        const ops = [
+          { op: "addNode", node: { id: "ag-added", kind: "echo", label: "AGAdded" } },
+          { op: "addEdge", edge: { src: "a", dst: "ag-added" } },
+          { op: "addEdge", edge: { src: "ag-added", dst: "END" } }
+        ];
+        return { result: { output: JSON.stringify(ops) }, dispose: () => {} };
+      }
+    };
+    const ws = fakeWebServer(ctx);
+    ctx.webServer = ws;
+    apply(ctx, { nodeDelayMs: 5, llmDelayMs: 5, keepRuns: 10, nodeExecutor: "real" });
+    await new Promise((r) => setTimeout(r, 50));
+    const engine = ctx.provided.value;
+    await engine.saveWorkflow({
+      id: "ops-agent", name: "Ops agent", entry: "a",
+      nodes: [{ id: "a", kind: "agent", label: "A", emitOps: true }],
+      edges: [{ src: "START", dst: "a" }]
+    });
+    const execAgent = { options: { provider: "deepseek", model: "deepseek-chat" } };
+    const runId = engine.startRun("ops-agent", "delegate", undefined, { agent: execAgent, subagentProvider: "in-process" }).runId;
+    let run = null;
+    for (let i = 0; i < 200 && run === null; i++) {
+      const cur = engine.getRun(runId);
+      if (cur && cur.status !== "running") { run = cur; break; }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    check("agent emitOps injects OPS_PROMPT", prompts.length > 0 && prompts[0].includes("graph-mutation ops"), prompts);
+    check("agent emitOps mutated graph (added node executed)", run && run.order.includes("ag-added"), run && run.order);
+    const mutEv = run && run.events.find((e) => e.type === "graph/mutate");
+    check("agent emitOps emitted graph/mutate ok", mutEv && mutEv.ok === true, mutEv && JSON.stringify(mutEv.errors));
+    await engine.deleteWorkflow("ops-agent");
+  }
+
+  // --- stage B: unparseable model output surfaces graph/mutate rejection ---
+  {
+    const ctx = stubCtx();
+    ctx.llm = {
+      stream: async function* () {
+        const junk = "sorry, no json from me today";
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "text-delta", index: 0, text: junk };
+        yield { type: "block-end", index: 0, block: { type: "text", text: junk } };
+        yield { type: "finish", reason: { kind: "stop" } };
+      }
+    };
+    const ws = fakeWebServer(ctx);
+    ctx.webServer = ws;
+    apply(ctx, { nodeDelayMs: 5, llmDelayMs: 5, keepRuns: 10, nodeExecutor: "real" });
+    await new Promise((r) => setTimeout(r, 50));
+    const engine = ctx.provided.value;
+    await engine.saveWorkflow({
+      id: "ops-bad", name: "Ops bad", entry: "l",
+      nodes: [{ id: "l", kind: "llm", label: "L", emitOps: true }],
+      edges: [{ src: "START", dst: "l" }, { src: "l", dst: "END" }]
+    });
+    const execAgent = { options: { provider: "deepseek", model: "deepseek-chat" } };
+    const runId = engine.startRun("ops-bad", "hi", undefined, { agent: execAgent }).runId;
+    let run = null;
+    for (let i = 0; i < 200 && run === null; i++) {
+      const cur = engine.getRun(runId);
+      if (cur && cur.status !== "running") { run = cur; break; }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const mutEv = run && run.events.find((e) => e.type === "graph/mutate");
+    check("unparseable ops rejected via graph/mutate", mutEv && mutEv.ok === false && Array.isArray(mutEv.errors) && mutEv.errors.length > 0, mutEv && JSON.stringify(mutEv.errors));
+    check("run completes normally despite ops rejection", run && run.status === "completed", run && run.status);
+    await engine.deleteWorkflow("ops-bad");
+  }
+
+  // --- inline predicates: gate / switch `source:"code"` via the code runtime ---
+  {
+    const ctx = stubCtx();
+    ctx.codeRuntime = codeRuntimeStub();
+    const ws = fakeWebServer(ctx);
+    ctx.webServer = ws;
+    apply(ctx, { nodeDelayMs: 5, llmDelayMs: 5, keepRuns: 10, nodeExecutor: "real" });
+    await new Promise((r) => setTimeout(r, 50));
+    const engine = ctx.provided.value;
+
+    async function pollRun(runId) {
+      for (let i = 0; i < 200; i++) {
+        const cur = engine.getRun(runId);
+        if (cur && cur.status !== "running") return cur;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return engine.getRun(runId);
+    }
+
+    await engine.saveWorkflow({
+      id: "gate-code-pass", name: "Gate code pass", entry: "g",
+      nodes: [
+        { id: "g", kind: "gate", label: "G", condition: { source: "code", code: "return (await graph.input()) === 'yes'" }, pass: "yes-node" },
+        { id: "yes-node", kind: "echo", label: "Yes" }
+      ],
+      edges: [{ src: "START", dst: "g" }, { src: "yes-node", dst: "END" }]
+    });
+    const codePass = await pollRun(engine.startRun("gate-code-pass", "yes").runId);
+    check("inline-code gate passes on true", codePass.status === "completed" && codePass.order.includes("yes-node"), codePass.status + " / " + codePass.order);
+
+    await engine.saveWorkflow({
+      id: "gate-code-block", name: "Gate code block", entry: "g",
+      nodes: [
+        { id: "g", kind: "gate", label: "G", condition: { source: "code", code: "return (await graph.input()) === 'yes'" }, pass: "yes-node" },
+        { id: "yes-node", kind: "echo", label: "Yes" }
+      ],
+      edges: [{ src: "START", dst: "g" }, { src: "yes-node", dst: "END" }]
+    });
+    const codeBlock = await pollRun(engine.startRun("gate-code-block", "no").runId);
+    check("inline-code gate blocks on false", codeBlock.status === "blocked" && codeBlock.blockedAt === "g" && !codeBlock.order.includes("yes-node"), codeBlock.status + " / " + codeBlock.order);
+
+    await engine.saveWorkflow({
+      id: "switch-code", name: "Switch code", entry: "s",
+      nodes: [
+        { id: "s", kind: "switch", label: "S", cases: [{ when: { source: "code", code: "return (await graph.input()) === 'a'" }, to: "a-node" }], default: "b-node" },
+        { id: "a-node", kind: "echo", label: "A" },
+        { id: "b-node", kind: "echo", label: "B" }
+      ],
+      edges: [{ src: "START", dst: "s" }, { src: "a-node", dst: "END" }, { src: "b-node", dst: "END" }]
+    });
+    const swCodeA = await pollRun(engine.startRun("switch-code", "a").runId);
+    const swCodeB = await pollRun(engine.startRun("switch-code", "zzz").runId);
+    check("inline-code switch routes to case", swCodeA.order.includes("a-node") && !swCodeA.order.includes("b-node"), swCodeA.order);
+    check("inline-code switch routes to default", swCodeB.order.includes("b-node") && !swCodeB.order.includes("a-node"), swCodeB.order);
+
+    await engine.deleteWorkflow("gate-code-pass");
+    await engine.deleteWorkflow("gate-code-block");
+    await engine.deleteWorkflow("switch-code");
+  }
+
+  // --- loop / retry / timeout primitives (nested graphs) ---
+  {
+    const ctx = stubCtx();
+    const rt = codeRuntimeStub();
+    ctx.codeRuntime = rt;
+    const ws = fakeWebServer(ctx);
+    ctx.webServer = ws;
+    apply(ctx, { nodeDelayMs: 5, llmDelayMs: 5, keepRuns: 10, nodeExecutor: "real" });
+    await new Promise((r) => setTimeout(r, 50));
+    const engine = ctx.provided.value;
+
+    async function pollRun(runId) {
+      for (let i = 0; i < 300; i++) {
+        const cur = engine.getRun(runId);
+        if (cur && cur.status !== "running") return cur;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return engine.getRun(runId);
+    }
+
+    // loop: iterate a nested echo graph while a code predicate holds.
+    await engine.saveWorkflow({
+      id: "loop-r", name: "Loop", entry: "lp",
+      nodes: [
+        { id: "lp", kind: "loop", label: "LP", maxIterations: 3, while: { source: "code", code: "return true" }, graph: {
+          entry: "inner", nodes: [{ id: "inner", kind: "echo", label: "Inner" }],
+          edges: [{ src: "START", dst: "inner" }, { src: "inner", dst: "END" }]
+        } }
+      ],
+      edges: [{ src: "START", dst: "lp" }, { src: "lp", dst: "END" }]
+    });
+    const loopRun = await pollRun(engine.startRun("loop-r", "x").runId);
+    const loopEv = loopRun.events.find((e) => e.type === "graph/loop");
+    const innerRuns = loopRun.events.filter((e) => e.type === "graph/node-start" && e.node === "inner").length;
+    check("loop ran maxIterations times", loopRun.status === "completed" && loopEv && loopEv.iterations === 3, JSON.stringify(loopEv));
+    check("loop nested node executed per iteration", innerRuns === 3, "innerRuns=" + innerRuns);
+
+    // retry: nested fn errors once then succeeds.
+    let attemptNo = 0;
+    rt.handler = async () => { attemptNo += 1; return attemptNo === 1 ? { error: "boom" } : { value: "ok" }; };
+    await engine.saveWorkflow({
+      id: "retry-r", name: "Retry", entry: "rt",
+      nodes: [
+        { id: "rt", kind: "retry", label: "RT", maxAttempts: 3, graph: {
+          entry: "f", nodes: [{ id: "f", kind: "fn", label: "F", code: "return 'x'" }],
+          edges: [{ src: "START", dst: "f" }, { src: "f", dst: "END" }]
+        } }
+      ],
+      edges: [{ src: "START", dst: "rt" }, { src: "rt", dst: "END" }]
+    });
+    const retryRun = await pollRun(engine.startRun("retry-r", "in").runId);
+    const retryEv = retryRun.events.find((e) => e.type === "graph/retry");
+    check("retry recovered on second attempt", retryRun.status === "completed" && retryRun.finalOutput === "ok" && retryEv && retryEv.attempts === 2 && retryEv.exhausted === false, retryRun.finalOutput + " / " + JSON.stringify(retryEv));
+
+    // timeout: nested fn takes longer than the budget; run reports a timeout.
+    rt.handler = async () => { await new Promise((r) => setTimeout(r, 60)); return { value: "late" }; };
+    await engine.saveWorkflow({
+      id: "timeout-r", name: "Timeout", entry: "to",
+      nodes: [
+        { id: "to", kind: "timeout", label: "TO", ms: 10, graph: {
+          entry: "f", nodes: [{ id: "f", kind: "fn", label: "F", code: "return 'x'" }],
+          edges: [{ src: "START", dst: "f" }, { src: "f", dst: "END" }]
+        } }
+      ],
+      edges: [{ src: "START", dst: "to" }, { src: "to", dst: "END" }]
+    });
+    const timeoutRun = await pollRun(engine.startRun("timeout-r", "in").runId);
+    const timeoutEv = timeoutRun.events.find((e) => e.type === "graph/timeout");
+    check("timeout tripped under budget", timeoutRun.status === "completed" && /^ERROR: timeout/.test(timeoutRun.finalOutput || "") && timeoutEv && timeoutEv.timedOut === true, timeoutRun.finalOutput + " / " + JSON.stringify(timeoutEv));
+
+    await engine.deleteWorkflow("loop-r");
+    await engine.deleteWorkflow("retry-r");
+    await engine.deleteWorkflow("timeout-r");
   }
 
   console.log(failures.length === 0 ? "\nALL TESTS PASSED" : `\n${failures.length} TEST(S) FAILED`);

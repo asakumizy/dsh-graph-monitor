@@ -136,6 +136,12 @@ Copy-Item "lib\client.js" "$dst\lib\"
 | `sleep` | 暂停（用于动画节奏） |
 | `parallel` | 并行扇出到多个下游分支 |
 | `merge` | 汇合并行分支后继续 |
+| `gate` | 条件放行/拦截：谓词为真透传到 `pass`，否则走 `fail`（无 `fail` 则 run 以 `blocked` 结束） |
+| `switch` | 多选一分支：按 `cases` 顺序第一个命中走对应 `to`，`default` 兜底（恰好一条） |
+| `subgraph` | 组合子工作流：把已固化套路封装成可复用新原语（`graph` 嵌套执行） |
+| `loop` | 迭代子图：`while` 谓词为真时反复执行，`maxIterations` 硬上限 |
+| `retry` | 失败重试子图：内嵌输出以 `ERROR` 开头即重试，至多 `maxAttempts` 次 |
+| `timeout` | 时间预算子图：`ms` 预算内完成透传，超时输出 `ERROR: timeout...` |
 
 ### fn 处理器目录
 
@@ -159,6 +165,14 @@ Copy-Item "lib\client.js" "$dst\lib\"
 | `human` / `presales` / `aftersales` | 客服意图：人工 / 售前咨询 / 售后问题 |
 | `returnRequest` / `warranty` / `repair` / `order` / `logistics` | 客服细分：退货退款 / 质保保修 / 维修故障 / 下单支付 / 物流 |
 | `isError` | 输出以 `ERROR` 开头（用于失败分支） |
+
+### 内联谓词（`source: "code"`）
+
+除命名目录 `router` 外，`gate` / `switch` / `loop` 的谓词（`condition` / `when` / `while`）还支持**内联 JavaScript**。内联代码经 DSH `codeRuntime` 执行（**绝不 `eval`**），运行时可用 `graph.input()` 取上游输入、`graph.stateGet(key)` 读结构化 State，返回值转为布尔；异常 / 空 / 无 codeRuntime 一律按「拦截 / 不命中」处理，不升级为运行失败。
+
+```json
+{ "kind": "gate", "condition": { "source": "code", "code": "return (await graph.input()).includes('approved')" } }
+```
 
 ### workflow JSON 形状
 
@@ -190,6 +204,52 @@ Copy-Item "lib\client.js" "$dst\lib\"
 | `parallel-demo` | 并行分支：fanout → sentiment/entities 并行 → merge → summarize（演示 `parallel`/`merge` 与 `reads`/`writesTo` 结构化 State） |
 
 （可通过设置编辑器自行扩展现有或新建 workflow。）
+
+---
+
+## 控制流原语（可进化工作流引擎）
+
+插件已从「固定 DAG 可视化」演进为**可进化工作流引擎**：除线性 `llm` / `agent` / `tool` / `fn` 节点外，新增六类**控制流原语**，用 `graph` 字段嵌套子工作流（子图节点会各自点亮、各自产生事件）：
+
+| 原语 | 关键字段 | 语义 |
+|---|---|---|
+| `gate` | `condition` / `pass` / `fail` | 谓词真 → 透传到 `pass`；假 → 走 `fail`，无 `fail` 则 run 以 `status:"blocked"` 结束（非失败、非继续） |
+| `switch` | `cases[].when/to` / `default` | 按 `cases` 顺序取第一个命中的 `to`，`default` 必填保证「恰好一条」 |
+| `subgraph` | `graph` | 组合子图，把已固化套路封装成可复用新原语 |
+| `loop` | `while` / `maxIterations` / `graph` | 每轮以子图最终 state 为输入迭代，`while` 为假退出 |
+| `retry` | `maxAttempts` / `graph` | 子图输出以 `ERROR` 开头即重跑，成功即透传 |
+| `timeout` | `ms` / `graph` | 预算内完成透传，超时输出 `ERROR: timeout after {ms}ms` |
+
+```json
+{
+  "id": "lp1",
+  "kind": "loop",
+  "label": "直到收敛",
+  "while": { "source": "code", "code": "return (await graph.input()) !== 'done'" },
+  "maxIterations": 10,
+  "graph": {
+    "entry": "step",
+    "nodes": [{ "id": "step", "kind": "fn", "code": "return 'done';" }],
+    "edges": [{ "src": "START", "dst": "step" }, { "src": "step", "dst": "END" }]
+  }
+}
+```
+
+### 模型驱动的编排（mutation ops）
+
+`llm` / `agent` 节点可设 `emitOps: true`，让模型**直接决定编排**——通过结构化输出产出图编辑指令 `ops` 数组，引擎先整体校验、后原子应用，并以 `graph/mutate` 事件反馈结果（含失败原因）：
+
+```json
+{ "ops": [
+  { "op": "addNode",  "node": { "id": "x", "kind": "fn", "code": "return 'hi';" } },
+  { "op": "addEdge",  "edge": { "src": "a", "dst": "x" } },
+  { "op": "rewire",   "edge": { "src": "a", "dst": "x" } },
+  { "op": "setEntry", "nodeId": "x" },
+  { "op": "skip",     "nodeId": "y" }
+] }
+```
+
+> 完整契约（每个原语的输入 / 输出 / 事件 / 边界情形，以及 ops 载荷 schema 与校验不变量）见 [docs/primitive-contract.md](docs/primitive-contract.md)。
 
 ---
 
